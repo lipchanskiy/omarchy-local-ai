@@ -2584,45 +2584,35 @@ with patch.object(a, "unit_active", return_value=False), patch.object(a, "write_
   check("the panel greys out a model the NPU can't take, with the reason",
         a.start_fit(a.load_model(rid), profile) == (False, "The NPU can't be opened"))
 # health.prompt: a start isn't done until the model answers one short prompt.
-prompt_rt = {"health": {"probe": ["true"], "prompt": True}}
-with patch.object(a.urllib.request, "urlopen") as opened:
-  a.answer_check(rid, "test-key", {"health": {"probe": ["true"]}})
-  check("a runtime without health.prompt sends no prompt", not opened.called)
-broken = a.urllib.error.HTTPError("http://x", 500, "Internal Server Error", {}, io.BytesIO(b'{"error":{"code":500,"message":"Compute error.","type":"server_error"}}'))
-with patch.object(a.urllib.request, "urlopen", side_effect=broken):
-  raises("a model that loads but can't compute fails its start, with the server's reason",
-         lambda: a.answer_check(rid, "test-key", prompt_rt), "500: Compute error.")
-with patch.object(a.urllib.request, "urlopen", side_effect=a.urllib.error.URLError("refused")):
-  raises("a model that doesn't answer the prompt fails its start", lambda: a.answer_check(rid, "test-key", prompt_rt), "didn't answer")
-class Answered:
-  def __enter__(self): return self
-  def __exit__(self, *rest): return False
-  def read(self, limit=None): return b'{"choices":[]}'
-with patch.object(a.urllib.request, "urlopen", return_value=Answered()) as opened:
-  a.answer_check(rid, "test-key", prompt_rt)
-  sent = opened.call_args.args[0]
-  check("the prompt asks for one token with the model's key",
-        json.loads(sent.data)["max_tokens"] == 1 and sent.unredirected_hdrs.get("Authorization") == "Bearer test-key")
-with patch.object(a.urllib.request, "urlopen", side_effect=a.http.client.BadStatusLine("")):
-  raises("a broken HTTP answer to the prompt fails the start too", lambda: a.answer_check(rid, "test-key", prompt_rt), "didn't answer")
+prompt_rt = dict(rt, health=dict(rt["health"], prompt=True))
+prompt_text = a.render_container("model", changed, prompt_rt, variant, roles, gpu, "a" * 16)
+check("a unit with health.prompt fails its start when the prompt check fails, before it shows as started",
+      0 < prompt_text.find(f"\nExecStartPost={a._quote(a.ENGINE)} answer-check model\n") < prompt_text.find("status --write --started"))
+check("a unit without health.prompt sends no prompt", "answer-check" not in a.render_container("model", changed, rt, variant, roles, gpu, "a" * 16))
+check("an older engine's prompt check is pointed at this one", a.UNIT_HOOK_RE.search("ExecStartPost=/old/engine answer-check model")[2] == "answer-check")
+def failing(error):
+  return patch.object(a.urllib.request, "urlopen", side_effect=error)
+def http_500(body):
+  return a.urllib.error.HTTPError("http://x", 500, "Internal Server Error", {}, body)
+with failing(http_500(io.BytesIO(b'{"error":{"code":500,"message":"Compute error.","type":"server_error"}}'))):
+  raises("a model that loads but can't compute fails its start, with the server's reason", lambda: a.answer_check(rid, "test-key"), "500: Compute error.")
+for error in (a.urllib.error.URLError("refused"), a.http.client.BadStatusLine("")):
+  with failing(error):
+    raises(f"a model that doesn't answer the prompt fails its start ({type(error).__name__})", lambda: a.answer_check(rid, "test-key"), "didn't answer")
 class CutShort:
   def read(self, *rest): raise a.http.client.IncompleteRead(b"")
   def close(self): pass
-with patch.object(a.urllib.request, "urlopen", side_effect=a.urllib.error.HTTPError("http://x", 500, "Internal Server Error", {}, CutShort())):
-  raises("an error answer cut short still fails the start with its status", lambda: a.answer_check(rid, "test-key", prompt_rt), "answered a prompt with 500")
-held, published = [], []
-def answering(request, timeout=None):
-  held.append(a.warming(rid))
-  return Answered()
-with patch.object(a.urllib.request, "urlopen", side_effect=answering):
-  a.answer_check(rid, "test-key", prompt_rt, publish=lambda: published.append(a.warming(rid)))
-check("the model shows as starting until it has answered the prompt", held == [True] and published == [True] and not a.warming(rid))
+with failing(http_500(CutShort())):
+  raises("an error answer cut short still fails the start with its status", lambda: a.answer_check(rid, "test-key"), "answered a prompt with 500")
+with patch.object(a.urllib.request, "urlopen") as opened:
+  opened.return_value.__enter__.return_value.read.return_value = b'{"choices":[]}'
+  a.cmd_answer_check([rid])
+  sent = opened.call_args.args[0]
+  check("the prompt asks for one token with the model's key",
+        json.loads(sent.data)["max_tokens"] == 1 and sent.unredirected_hdrs.get("Authorization") == f"Bearer {a.ensure_key()}")
 check("health.prompt must be a boolean", "health.prompt" in " ".join(a.validate_runtime("server", dict(runtime, health={"probe": ["true"], "prompt": "yes"}))))
 check("health.prompt is only for an OpenAI API", "health.prompt" in " ".join(a.validate_runtime("server", dict(runtime, api="sdcpp", health={"probe": ["true"], "prompt": True}))))
 check("health.prompt = true validates", not a.validate_runtime("server", dict(runtime, health={"probe": ["true"], "prompt": True})))
-with patch.object(a, "unit_active", return_value=False), patch.object(a, "write_status"), patch.object(a, "evict_idle_weights"), patch.object(a, "check_headroom", return_value=(100.0, 90.0)), patch.object(a, "free_memory", return_value=(52.0, 64.0)), patch.object(a, "ensure_image"), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "answer_check", side_effect=a.LocalError("The model loaded but answered a prompt with 500", "Loaded but can't answer")), patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0, stdout="")) as systemctl:
-  raises("a start whose model can't answer fails", lambda: a._start(SimpleNamespace(recipe=rid), cat, profile), "answered a prompt")
-  check("and stops the model it started", ("stop", a.unit_name(rid)) in [call.args for call in systemctl.call_args_list])
 check("a pair's memory is both ranks'", a.ram_used_gib({"pair": {"peer": "10.99.1.2"}}, 100.0, 10.0, 120.0, 29.0) == 181.0 and a.ram_used_gib({"pair": {"peer": "10.99.1.2"}}, 100.0, 10.0, None, 29.0) == 180.0 and a.ram_used_gib({}, 100.0, 10.0, None, None) == 90.0)
 check("a pair's memory is shown against both machines", a.nodes_ram_gib({"pair": {"peer": "10.99.1.2"}}, {"ram_gib": 121.9, "pair": {"peer": "10.99.1.2", "ram_gib": 121.7}}) == 243.6 and a.nodes_ram_gib({}, {"ram_gib": 121.9, "pair": {"peer": "10.99.1.2", "ram_gib": 121.7}}) == 121.9)
 check("a pair's memory total is its own peer's, not a later link's", a.nodes_ram_gib({"pair": {"peer": "10.99.1.2"}, "profile": {"pair": {"peer": "10.99.1.2", "ram_gib": 121.7}}}, {"ram_gib": 121.9, "pair": {"peer": "10.99.1.3", "ram_gib": 60.0}}) == 243.6)
