@@ -2604,6 +2604,10 @@ class CutShort:
   def close(self): pass
 with failing(http_500(CutShort())):
   raises("an error answer cut short still fails the start with its status", lambda: a.answer_check(rid, "test-key"), "answered a prompt with 500")
+with failing(a.urllib.error.URLError("refused")), patch.object(a, "systemctl") as systemctl, patch.object(a, "record_error") as recorded:
+  raises("a model that can't answer fails the unit's start step", lambda: a.cmd_answer_check([rid]), "didn't answer")
+  check("and is stopped instead of loaded again and again", systemctl.call_args.args == ("stop", "--no-block", a.unit_name(rid))
+        and recorded.call_args.args == (rid, "Loaded but can't answer: omarchy models logs shows why"))
 with patch.object(a.urllib.request, "urlopen") as opened:
   opened.return_value.__enter__.return_value.read.return_value = b'{"choices":[]}'
   a.cmd_answer_check([rid])

@@ -3902,9 +3902,11 @@ def answer_check(rid, key):
       message = json.loads(error.read(HTTP_MAX_BYTES)).get("error", {}).get("message", "")
     except (ValueError, AttributeError, OSError, http.client.HTTPException):
       message = ""
-    raise LocalError(f"The model loaded but answered a prompt with {error.code}{': ' + message if message else ''}") from None
+    raise LocalError(f"The model loaded but answered a prompt with {error.code}{': ' + message if message else ''}",
+                     "Loaded but can't answer: omarchy models logs shows why") from None
   except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
-    raise LocalError(f"The model loaded but didn't answer a prompt: {error}") from None
+    raise LocalError(f"The model loaded but didn't answer a prompt: {error}",
+                     "Loaded but can't answer: omarchy models logs shows why") from None
 
 
 def warmup_vocabulary(rid, fileset):
@@ -4719,7 +4721,13 @@ def pair_remove(manifest, local_only=False):
 
 def cmd_answer_check(argv):
   rid, = argv
-  answer_check(rid, ensure_key())
+  try:
+    answer_check(rid, ensure_key())
+  except LocalError as error:
+    # Loading it again would fail the same way, so systemd isn't left to retry.
+    record_error(rid, error.short)
+    systemctl("stop", "--no-block", unit_name(rid))
+    raise
   return 0
 
 
