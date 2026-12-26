@@ -151,7 +151,7 @@ jobs:
             target=(--target cuda)
           fi
           context="images/$directory"
-          case $NAME in voice-cuda|voice-rocm|voice-danish-cpu) context=images ;; esac
+          case $NAME in voice-cuda|voice-rocm|voice-danish-cpu|voice-npu) context=images ;; esac
           read -ra cache <<<"$CACHE"
           # The NPU image targets arm64 from an x86 runner; its toolchain stage names amd64 itself.
           platform=()

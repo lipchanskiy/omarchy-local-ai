@@ -321,9 +321,9 @@ with (patch.object(a, "load_catalog", return_value=cards_cat), patch.object(a, "
       patch.object(a, "local_held_vram_gib", return_value=0.0), patch.object(a, "load_measurement", return_value={}), patch.object(a, "detach_use", return_value=0) as detached):
   a.cmd_use(["cards", "--detach"])
   placed = detached.call_args.kwargs
-  a.cmd_use(["cards", "--detach", "--gpu", "nvidia-rtx4090"])
-  check("use sets up on the card with room, and --gpu keeps to the one it names",
-        placed["gpu"] is nv_small and placed["variant"]["ctx"] == 65536 and detached.call_args.kwargs["gpu"] is nv_big, repr(placed))
+  check("use sets up on the card with room", placed["gpu"] is nv_small and placed["variant"]["ctx"] == 65536, repr(placed))
+  raises("--gpu keeps to the card it names, even one without room",
+         lambda: a.cmd_use(["cards", "--detach", "--gpu", "nvidia-rtx4090"]), "needs 11 GiB of GPU memory, and other apps leave 6.0 GiB")
 
 with patch.object(a, "platform_name", return_value="aarch64-n1x"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}), \
      patch.object(a, "_nvidia_smi", return_value=[]):
@@ -541,126 +541,158 @@ check("integrated graphics on xe with no name of its own is named by its device 
 (drm / "devices" / "0000:00:02.0" / "driver").symlink_to(drm / "drivers" / "i915")
 check("integrated graphics on the older i915 driver is no GPU", a.intel_gpus(64, str(drm)) == [])
 
-# The Hexagon NPU of a Snapdragon X laptop: its SoC from the device tree, the FastRPC node and DMA
-# heap it opens, and the DSP shell folder a conf.d file names for the machine's model.
+hexengine = (Path(os.environ["ENGINE_ROOT"]) / "images/hexengine/Containerfile").read_text()
+check("HexEngine separates FastRPC's DSP search paths with a semicolon",
+      any("DSP_LIBRARY_PATH=/vendor/dsp/cdsp;/vendor/dsp" in shlex.split(line)
+          for line in hexengine.replace("\\\n", " ").splitlines() if line.startswith("ENV ")))
+
+# A Snapdragon X2 Elite's SoC identifies the NPU. FastRPC selects the firmware by board model.
 qcom = Path(os.environ["HOME"]) / "qcom"
-qdt, qconf = qcom / "dt", qcom / "share"
-qdt.mkdir(parents=True)
-(qdt / "compatible").write_bytes(b"microsoft,denali\0qcom,x1p64100\0qcom,x1e80100\0")
-(qdt / "model").write_bytes(b"Microsoft Surface Pro 11th Edition (LCD)\0")
-(qconf / "conf.d").mkdir(parents=True)
-(qconf / "conf.d" / "surface.yaml").write_text('machines:\n  "Microsoft Surface Pro 11th Edition (LCD)":\n    DSP_LIBRARY_PATH: "x1e80100/microsoft/Denali/dsp"\n  "Other Laptop":\n    DSP_LIBRARY_PATH: "x1e80100/other/dsp"\n')
-(qconf / "x1e80100/microsoft/Denali/dsp/cdsp").mkdir(parents=True)
-(qconf / "x1e80100/microsoft/Denali/dsp/cdsp/fastrpc_shell_unsigned_3").write_bytes(b"")
-qnode, qheap = qcom / "fastrpc-cdsp", qcom / "dma-heap"
-qnode.write_bytes(b""); qheap.write_bytes(b"")
-with patch.object(a, "FASTRPC_NODE", str(qnode)), patch.object(a, "DMA_HEAP_NODE", str(qheap)):
-  npus = a.qualcomm_npus(str(qdt), str(qconf))
-  check("a Snapdragon X NPU with its DSP shell is found", [(n["vendor"], n["family"], n["memory_gib"], n["dsp_dir"]) for n in npus]
-        == [("qualcomm", "qualcomm-x1", 3.5, str(qconf / "x1e80100/microsoft/Denali/dsp"))], npus)
-  check("an NPU ready to run reports no issue", npus[0]["issue"] == "", npus)
-  def issue():
-    found = a.qualcomm_npus(str(qdt), str(qconf))
-    return (found[0]["dsp_dir"], found[0]["issue"]) if found else None
-  (qdt / "model").write_bytes(b"Other Laptop\0")
-  check("a machine whose DSP folder has no shell has the NPU, but says the DSP firmware is missing",
-        issue()[0] == "" and "No DSP firmware" in issue()[1] and "Other Laptop" in issue()[1], issue())
-  # Each escape leads to a folder that does hold a shell, so only the containment check refuses it.
-  (qcom / "outside/cdsp").mkdir(parents=True)
-  (qcom / "outside/cdsp/fastrpc_shell_3").write_bytes(b"")
-  (qconf / "x1e80100/link").symlink_to(qcom / "outside")
-  for name, path in (("a relative path", "../outside"), ("an absolute path", str(qcom / "outside")), ("a symlink", "x1e80100/link")):
-    (qconf / "conf.d" / "surface.yaml").write_text(f'machines:\n  "Other Laptop":\n    DSP_LIBRARY_PATH: "{path}"\n')
-    check(f"{name} out of the firmware tree is no DSP folder", issue()[0] == "" and "No DSP firmware" in issue()[1], issue())
-  (qconf / "conf.d" / "surface.yaml").write_text('machines:\n  "Other Laptop":\n    DSP_LIBRARY_PATH: "x1e80100/../x1e80100/microsoft/Denali/dsp"\n')
-  check("a path that stays in the firmware tree is resolved", issue() == (str(qconf / "x1e80100/microsoft/Denali/dsp"), ""), issue())
-  (qconf / "conf.d" / "surface.yaml").write_text('other:\n  "Other Laptop":\n    DSP_LIBRARY_PATH: "x1e80100/microsoft/Denali/dsp"\n')
-  check("a model outside the machines mapping is no DSP folder", issue()[0] == "", issue())
-  # FastRPC reads conf.d in name order and keeps the last file that names the model.
-  (qconf / "conf.d" / "surface.yaml").write_text('machines:\n  "Other Laptop":\n    DSP_LIBRARY_PATH: "x1e80100/microsoft/Denali/dsp"\n')
-  (qconf / "conf.d" / "zz-later.yaml").write_text('machines:\n  "Other Laptop":\n    DSP_LIBRARY_PATH: "x1e80100/other/dsp"\n')
-  check("the last conf.d file to name the model wins, as in FastRPC", issue()[0] == "" and "No DSP firmware" in issue()[1], issue())
-  (qconf / "conf.d" / "zz-later.yaml").unlink()
-  check("an earlier file counts once no later one names the model", issue() == (str(qconf / "x1e80100/microsoft/Denali/dsp"), ""), issue())
-  check("conf.d files are read as FastRPC's YAML reads them",
-        a.qualcomm_machines('# c\nmachines:\n  "A: B":  # c\n      DSP_LIBRARY_PATH: a/dsp  # c\n  C:\n    OTHER: x\n    DSP_LIBRARY_PATH: \'c/dsp\'\n'
-                            '  D: value\n    DSP_LIBRARY_PATH: d/dsp\nother:\n  E:\n    DSP_LIBRARY_PATH: e/dsp\n')
-        == {"A: B": "a/dsp", "C": "c/dsp"})
-  check("conf.d entries with FastRPC's CDSP_ARCH beside the path, quoted or not, are read",
-        a.qualcomm_machines('machines:\n  "ASUS Zenbook A14 (UX3407QA)":\n    DSP_LIBRARY_PATH: x1p42100/ASUSTeK/zenbook-a14/dsp\n    CDSP_ARCH: v73\n'
-                            '  "Microsoft Surface Pro 11th Edition (LCD)":\n    DSP_LIBRARY_PATH: "x1e80100/microsoft/Denali/dsp"\n    CDSP_ARCH: v73\n')
-        == {"ASUS Zenbook A14 (UX3407QA)": "x1p42100/ASUSTeK/zenbook-a14/dsp",
-            "Microsoft Surface Pro 11th Edition (LCD)": "x1e80100/microsoft/Denali/dsp"})
-  (qdt / "compatible").write_bytes(b"qcom,sm8650\0")
-  check("a SoC without a supported NPU has none", a.qualcomm_npus(str(qdt), str(qconf)) == [])
-with patch.object(a, "FASTRPC_NODE", str(qcom / "missing")), patch.object(a, "DMA_HEAP_NODE", str(qheap)):
-  (qdt / "compatible").write_bytes(b"qcom,x1e80100\0")
-  (qdt / "model").write_bytes(b"Microsoft Surface Pro 11th Edition (LCD)\0")
-  missing = a.qualcomm_npus(str(qdt), str(qconf))
-  check("an NPU whose node doesn't exist says the DSP hasn't started", "hasn't started" in missing[0]["issue"]
-        and str(qcom / "missing") in missing[0]["issue"], missing)
-qshut = qcom / "shut"
-qshut.write_bytes(b""); qshut.chmod(0)
-with patch.object(a, "FASTRPC_NODE", str(qshut)), patch.object(a, "DMA_HEAP_NODE", str(qheap)):
-  closed = a.qualcomm_npus(str(qdt), str(qconf))
-  check("an NPU this user can't open says who Omarchy opens it to", os.geteuid() == 0 or ("logged in at the machine" in closed[0]["issue"]
-        and str(qshut) in closed[0]["issue"] and "hasn't started" not in closed[0]["issue"]), closed)
-npu = {"vendor": "qualcomm", "family": "qualcomm-x1", "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True,
-       "memory_gib": 3.5, "max_memory_gib": 3.5, "dsp_dir": "/usr/share/qcom/x1e80100/microsoft/Denali/dsp", "issue": "", "sysfs": ""}
-with patch.object(a, "platform_name", return_value="aarch64-qualcomm"), patch.object(a, "amd_gpus", return_value=[]), \
-     patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "nvidia_gpus", return_value=[]), \
-     patch.object(a, "qualcomm_npus", return_value=[dict(npu)]), patch.object(a, "meminfo", return_value={"MemTotal": 15 * 2**30}):
-  check("a Snapdragon X machine offers its NPU", [g["family"] for g in a.machine_profile()["gpus"]] == ["qualcomm-x1"])
-npu_runtime = dict(runtime, gpus=["qualcomm-x1"], run={"devices": ["fastrpc"], "group_add": "keep-groups"})
-check("an NPU runtime reaches the NPU through fastrpc", not a.validate_runtime("server", npu_runtime))
-check("an NPU runtime can't take a GPU's devices", bool(a.validate_runtime("server", dict(npu_runtime, run={"devices": ["fastrpc", "render"]}))))
-check("an NPU runtime needs the fastrpc device", bool(a.validate_runtime("server", dict(npu_runtime, run={"devices": []}))))
-check("a GPU runtime can't take the NPU's device", bool(a.validate_runtime("server", dict(runtime, run={"devices": ["render", "fastrpc"]}))))
-check("an NPU runtime runs on the NPU and not on a GPU", a.runtime_supports(npu_runtime, npu) and not a.runtime_supports(npu_runtime, gpu) and not a.runtime_supports(runtime, npu))
-check("the NPU gets its node, the DMA heap and the DSP folder read-only at /vendor/dsp",
+dt, conf = qcom / "dt", qcom / "share/conf.d"
+dt.mkdir(parents=True)
+conf.mkdir(parents=True)
+(dt / "compatible").write_bytes(b"asus,zenbook-a16-ux3607oa\0qcom,glymur\0")
+(dt / "model").write_bytes(b"ASUS Zenbook A16 (UX3607OA)\0")
+dsp = conf.parent / "glymur/ASUSTeK/UX3607OA/dsp"
+(dsp / "cdsp").mkdir(parents=True)
+board = 'machines:\n  "ASUS Zenbook A16 (UX3607OA)":\n    CDSP_ARCH: v81\n    DSP_LIBRARY_PATH: '
+(conf / "board.yaml").write_text(board + "glymur/ASUSTeK/UX3607OA/dsp  # firmware\n")
+check("FastRPC reads plain and quoted scalars and only looks under machines",
+      a.qualcomm_machines('# comment\nmachines:\n  "A: B":  # model\n    DSP_LIBRARY_PATH: a/dsp  # path\n'
+                          "  C:\n    OTHER: x\n    DSP_LIBRARY_PATH: 'c/dsp'\n  D: value\n    DSP_LIBRARY_PATH: d/dsp\n"
+                          "other:\n  E:\n    DSP_LIBRARY_PATH: e/dsp\n") == {"A: B": "a/dsp", "C": "c/dsp"})
+check("FastRPC ignores malformed or escaped scalars and tab indentation",
+      a._yaml_pair('key: "bad') is None and a._yaml_pair(r'key: "bad\n"') is None
+      and not a.qualcomm_machines('machines:\n\tA:\n    DSP_LIBRARY_PATH: a/dsp\n'))
+check("the last DSP_LIBRARY_PATH in a machine entry wins even when empty",
+      a.qualcomm_machines("machines:\n  A:\n    DSP_LIBRARY_PATH: old\n    DSP_LIBRARY_PATH: ''\n") == {"A": ""})
+
+def detect_npu():
+  return a.qualcomm_npus(str(dt), str(conf.parent))
+
+node, heap = qcom / "fastrpc-cdsp", qcom / "system"
+node.touch()
+with patch.object(a, "FASTRPC_NODE", str(node)), patch.object(a, "DMA_HEAP_NODE", str(heap)):
+  check("a missing DMA heap is reported by path", str(heap) in detect_npu()[0]["issue"])
+  heap.touch()
+  with patch.object(os, "access", side_effect=lambda path, mode: path != str(node)):
+    issue = detect_npu()[0]["issue"]
+    check("an unreadable CDSP node is distinct from missing firmware", str(node) in issue and "logged in" in issue)
+  check("a firmware folder needs a CDSP shell", "No DSP firmware" in detect_npu()[0]["issue"])
+  signed = dsp / "cdsp/fastrpc_shell_3"
+  signed.touch()
+  rejected, = detect_npu()
+  check("the signed CDSP shell alone cannot run HexEngine", not rejected["dsp_dir"] and "No DSP firmware" in rejected["issue"])
+  signed.rename(dsp / "cdsp/fastrpc_shell_unsigned_3")
+  npu, = detect_npu()
+  check("Glymur has a 3.7 GiB window and accepts its board's unsigned CDSP shell",
+        npu["vendor"] == "qualcomm" and npu["family"] == "qualcomm-x2-elite" and npu["unified"]
+        and npu["memory_gib"] == npu["max_memory_gib"] == 3.7 and npu["dsp_dir"] == str(dsp) and npu["issue"] == "", npu)
+  (conf / "later.yml").write_text(board + "missing", encoding="utf-16")
+  check("an undecodable UTF-16 conf.d file leaves the working board mapping intact", detect_npu() == [npu])
+  (conf / "later.yml").write_text(board + '"glymur/../glymur/ASUSTeK/UX3607OA/dsp"')
+  check("a normalized path within the firmware tree works too", detect_npu() == [npu])
+  outside = qcom / "outside"
+  (outside / "cdsp").mkdir(parents=True)
+  (outside / "cdsp/fastrpc_shell_unsigned_3").touch()
+  (conf.parent / "link").symlink_to(outside)
+  for label, path in (("an empty DSP_LIBRARY_PATH", ""), ("a parent escape", "../outside"),
+                      ("an absolute path", str(dsp)), ("a symlink escape", "link")):
+    (conf / "later.yml").write_text(board + f'"{path}"')
+    rejected = detect_npu()[0]
+    check(f"the last file wins and fails closed on {label}",
+          not rejected["dsp_dir"] and "No DSP firmware" in rejected["issue"])
+  (conf / "later.yml").write_text(board.replace("ASUS", "Other") + "missing")
+  check("a later file for another board leaves the first match intact", detect_npu() == [npu])
+  for soc in ("x1e80100", "x1p64100", "x1p42100"):
+    (dt / "compatible").write_bytes(f"microsoft,denali\0qcom,{soc}\0".encode())
+    first, = detect_npu()
+    check(f"{soc} has the first generation's NPU, with a 3.5 GiB window", (first["family"], first["memory_gib"], first["issue"]) == ("qualcomm-x1", 3.5, ""), first)
+  check("an X2 Elite runtime can't run on it", not a.runtime_supports(dict(runtime, gpus=["qualcomm-x2-elite"], run={"devices": ["fastrpc"]}), first))
+  (dt / "compatible").write_bytes(b"qcom,sm8650\0")
+  check("an unsupported SoC offers no NPU", detect_npu() == [])
+
+with patch.object(a, "platform_name", return_value="aarch64-qualcomm") as platform_name, \
+     patch.object(a, "amd_gpus", side_effect=list), patch.object(a, "intel_gpus", return_value=[]), \
+     patch.object(a, "nvidia_gpus", return_value=[]), patch.object(a, "qualcomm_npus", return_value=[npu]), \
+     patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30}), patch("sys.stdout", new_callable=io.StringIO) as out:
+  a.cmd_profile(["--json"])
+  npu_profile = json.loads(out.getvalue())
+  platform_name.return_value = "x86"
+  other_profile = a.machine_profile()
+check("profile --json only reports the NPU on Qualcomm hosts", npu_profile["gpus"] == [npu] and not other_profile["gpus"])
+npu_runtime = dict(runtime, gpus=["qualcomm-x2-elite"], run={"devices": ["fastrpc"]})
+check("a Qualcomm runtime may target the vendor or the X2 Elite",
+      not a.validate_runtime("server", npu_runtime) and not a.validate_runtime("server", dict(npu_runtime, gpus=["qualcomm"])))
+check("the NPU runtime matches only its target", a.runtime_supports(npu_runtime, npu)
+      and not a.runtime_supports(npu_runtime, gpu) and not a.runtime_supports(runtime, npu))
+for devices in ([], ["render"], ["fastrpc", "render"], ["fastrpc", "kfd"], ["fastrpc", "cdi-nvidia"]):
+  check(f"an NPU runtime refuses {devices}", bool(a.validate_runtime("server", dict(npu_runtime, run={"devices": devices}))))
+for vendor, devices in (("amd", ["render"]), ("intel", ["render"]), ("nvidia", ["cdi-nvidia"]), ("cpu", [])):
+  check(f"FastRPC is unavailable to {vendor} runtimes",
+        bool(a.validate_runtime("server", dict(runtime, gpus=[vendor], run={"devices": devices + ["fastrpc"]}))))
+check("FastRPC exposes only the CDSP, system DMA heap and read-only DSP folder",
       a.device_lines(npu_runtime, npu) == ["AddDevice=/dev/fastrpc-cdsp", "AddDevice=/dev/dma_heap/system",
-                                           "Volume=/usr/share/qcom/x1e80100/microsoft/Denali/dsp:/vendor/dsp:ro"])
-try:
-  a.device_lines(npu_runtime, dict(npu, dsp_dir="/a b:/etc"))
-  check("an unsafe DSP folder is refused", False)
-except a.LocalError:
-  pass
-subids = Path(os.environ["HOME"]) / "subids"
-subids.write_text(f"{os.environ.get('USER') or Path(os.environ['HOME']).name}:100000:65536\n")
-qnode.chmod(0o444); qheap.chmod(0o444)
-with patch.object(a, "FASTRPC_NODE", str(qnode)), patch.object(a, "DMA_HEAP_NODE", str(qheap)), \
-     patch.object(a, "device_lines", return_value=[f"AddDevice={qnode}", f"AddDevice={qheap}", f"Volume={qconf}:/vendor/dsp:ro"]), \
-     patch.object(a, "_read", side_effect=lambda path, default="": subids.read_text() if path in ("/etc/subuid", "/etc/subgid") else default):
-  def preflight(gpu):
-    try:
-      a.preflight(npu_runtime, gpu)
-      return True
-    except a.LocalError as error:
-      return str(error)
-  check("the NPU's nodes need only read access, as FastRPC opens them", preflight(dict(npu, dsp_dir=str(qconf))) is True, preflight(dict(npu, dsp_dir=str(qconf))))
-  check("preflight reports why the NPU can't run yet", preflight(dict(npu, issue="update Omarchy")) == "update Omarchy")
-  check("preflight reports a DSP folder removed since detection", "is gone" in str(preflight(dict(npu, dsp_dir=str(qcom / "removed")))))
-# The NPU's buffers come from the system DMA heap: pinned, charged to no cgroup, one per buffer
-# however many descriptors share it.
-dma_root, dma_proc = Path(os.environ["HOME"]) / "dma-cg", Path(os.environ["HOME"]) / "dma-proc"
-(dma_root / "npu.service").mkdir(parents=True)
-(dma_root / "npu.service" / "memory.stat").write_text(f"anon {2**27}\nfile {2**30}\n")
-(dma_root / "npu.service" / "cgroup.procs").write_text("4242\n")
-(dma_proc / "4242" / "fdinfo").mkdir(parents=True)
-for fd, ino, size, exporter in ((3, 11, 2**30, "system"), (4, 11, 2**30, "system"), (5, 12, 2**29, "system"), (6, 13, 2**30, "amdgpu")):
-  (dma_proc / "4242" / "fdinfo" / str(fd)).write_text(f"pos:\t0\nflags:\t02\nsize:\t{size}\ncount:\t2\nexp_name:\t{exporter}\nino:\t{ino}\n")
-with patch.object(a, "_nvidia_compute_vram_bytes", return_value=0):
-  check("a model's DMA heap buffers count as held, once per buffer, and other exporters' don't",
-        a.held_bytes("/npu.service", str(dma_root), str(dma_proc)) == 2**27 + 2**30 + 2**29,
-        a.held_bytes("/npu.service", str(dma_root), str(dma_proc)))
-npu_catalog = SimpleNamespace(recipes={"npu-model": {"runtime": "npu", "variant": [{"ctx": 4096, "peak_ram_gib": 4, "peak_gpu_gib": 3}]}},
-                              runtimes={"npu": npu_runtime})
-check("a model for an NPU that isn't ready is unavailable, and says why",
-      a.compatibility(npu_catalog, "npu-model", {"ram_gib": 15, "ram_class": 32}, dict(npu, issue="update Omarchy"))
-      == (None, "update Omarchy")
-      and a.compatibility(npu_catalog, "npu-model", {"ram_gib": 15, "ram_class": 32}, npu)[0] is not None)
-check("a variant bigger than the NPU's window doesn't fit it", not a.fits({"ctx": 4096, "peak_ram_gib": 5, "peak_gpu_gib": 3.8}, {"ram_gib": 15, "ram_class": 32}, npu)[0]
-      and a.fits({"ctx": 4096, "peak_ram_gib": 5, "peak_gpu_gib": 3.2}, {"ram_gib": 15, "ram_class": 32}, npu)[0])
+                                           f"Volume={dsp}:/vendor/dsp:ro"])
+raises("Quadlet refuses an unsafe DSP folder", lambda: a.device_lines(npu_runtime, dict(npu, dsp_dir="/a b:/etc")))
+subids = f"{os.environ.get('USER') or Path(os.environ['HOME']).name}:100000:65536\n"
+with patch.object(a, "_read", return_value=subids), patch.object(os, "access", return_value=True) as access:
+  a.preflight(npu_runtime, npu)
+  check("FastRPC preflight checks both devices for read access only",
+        [c.args for c in access.call_args_list] == [(a.FASTRPC_NODE, os.R_OK), (a.DMA_HEAP_NODE, os.R_OK)])
+  access.return_value = False
+  raises("preflight rechecks access after detection", lambda: a.preflight(npu_runtime, npu), a.FASTRPC_NODE)
+  raises("preflight rejects removed firmware", lambda: a.preflight(npu_runtime, dict(npu, dsp_dir=str(qcom / "gone"))), "is gone")
+  raises("preflight reports the NPU issue", lambda: a.preflight(npu_runtime, dict(npu, issue="missing shell")), "missing shell")
+
+npu_variant = dict(variant, peak_ram_gib=6, peak_gpu_gib=3.7)
+npu_catalog = SimpleNamespace(recipes={"model": dict(recipe, variant=[npu_variant])}, runtimes={"server": npu_runtime})
+check("the NPU fits at the window limit and cannot exceed it even in Tiny",
+      a.compatibility(npu_catalog, "model", npu_profile, npu) == (npu_variant, "")
+      and not a.fits(dict(npu_variant, peak_gpu_gib=3.8), dict(npu_profile, tiny=True), npu)[0])
+unready = dict(npu, issue="missing shell")
+npu_manifest = {"recipe_id": "model", "variant": npu_variant, "gpu": npu["family"]}
+unready_profile = dict(npu_profile, gpus=[unready])
+check("an unavailable NPU explains why at setup and start",
+      a.compatibility(npu_catalog, "model", npu_profile, unready) == (None, "missing shell")
+      and a.start_fit(npu_manifest, unready_profile) == (False, "missing shell"))
+with patch.object(a, "resolve_model", return_value=npu_manifest), patch.object(a, "unit_active", return_value=False), \
+     patch.object(a, "write_status"), patch.object(a, "evict_idle_weights"), patch.object(a, "repair_unit_hooks"), \
+     patch.object(a, "check_headroom") as headroom, patch.object(a, "systemctl") as ctl:
+  raises("a start rechecks the NPU after setup", lambda: a._start(SimpleNamespace(recipe="model"), npu_catalog, unready_profile), "missing shell")
+  check("an NPU issue prevents the memory check and unit start", not headroom.called and not ctl.called)
+
+# A firmware package can move the board's DSP folder after use wrote the Quadlet.
+old_npu = dict(npu, dsp_dir=str(conf.parent / "old"))
+saved_setup = dict(npu_manifest, recipe=npu_catalog.recipes["model"], runtime=npu_runtime, image=npu_runtime["image"],
+                   roles={"model": "model.gguf"}, fileset="a" * 16, profile=dict(npu_profile, gpus=[old_npu]))
+with patch.object(a, "home", return_value=str(qcom)), patch.object(a, "write_status"), patch.object(a, "evict_idle_weights"), \
+     patch.object(a, "free_memory", return_value=(24, 3.7)), patch.object(a, "reclaim_page_cache"), \
+     patch.object(a, "ensure_image"), patch.object(a, "ensure_key"), \
+     patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0, stdout="ActiveState=inactive")) as ctl:
+  a.save_model(saved_setup, started=False)
+  old_unit = a.render_container("model", saved_setup["recipe"], npu_runtime, npu_variant,
+                                saved_setup["roles"], old_npu, saved_setup["fileset"])
+  a.write_atomic(a.quadlet_path("model"), old_unit)
+  check("moving DSP firmware needs no catalog update", a.pending_update(saved_setup, npu_catalog, npu_profile) is None)
+  start_model = SimpleNamespace(recipe="model")
+  check("start replaces the stale DSP mount and reloads systemd before starting",
+        a._start(start_model, npu_catalog, npu_profile) == 0
+        and Path(a.quadlet_path("model")).read_text() == old_unit.replace(old_npu["dsp_dir"], str(dsp))
+        and [c.args[0] for c in ctl.call_args_list if c.args[0] in ("daemon-reload", "start")] == ["daemon-reload", "start"])
+  ctl.reset_mock()
+  check("a matching DSP mount needs no further reload",
+        a._start(start_model, npu_catalog, npu_profile) == 0 and not any(c.args[0] == "daemon-reload" for c in ctl.call_args_list))
+
+# A 32 GB Arc 140V gets Inkling with 64K unless asked for more: 131K took its desktop down (#220).
+inkling = a.load_catalog().recipes["inkling-2-mini-llamacpp"]
+for family, ctx, want in (("intel-arc-140v", None, 65536), ("intel-arc-140v", 131072, 131072), ("intel-arc-b390", None, 131072)):
+  igpu = {"vendor": "intel", "family": family, "memory_gib": 23.1, "max_memory_gib": 23.1, "unified": True}
+  laptop = {"platform": "x86", "ram_gib": 30.8, "ram_class": 32, "gpus": [igpu]}
+  picked = a.pick_variant(inkling, laptop, igpu, ctx)[0]
+  check(f"Inkling on a 32 GB {family} with ctx {ctx} gets {want}", picked["ctx"] == want, repr(picked))
+  with patch.object(a, "free_memory", return_value=(28.0, 23.0)):
+    check(f"Voice picks the same Inkling on a 32 GB {family} with ctx {ctx}", a.voice_variant(inkling, picked, laptop, igpu, ctx)["ctx"] == want)
 
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
 # compute-capable APUs and discrete AMD cards remain.
@@ -1000,6 +1032,13 @@ check("status_record reports vram_total_gib, vram_free_gib and vram_device on a 
 check("gpu_used_gib uses peak_gpu_gib for media models and observed gpu_used_gib for text models",
       a.gpu_used_gib({"recipe": {"kind": "music"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 8}, "observed": {"gpu_used_gib": 0.2}}) == 8
       and a.gpu_used_gib({"recipe": {"kind": "text"}, "variant": {"peak_ram_gib": 4, "peak_gpu_gib": 23.3}, "observed": {"gpu_used_gib": 22.9}}) == 22.9)
+
+# With two GPUs and nothing measured on either, a model is offered in its build for the stronger one.
+hybrid_nvidia = {"vendor": "nvidia", "family": "nvidia-rtx5070-ti-laptop", "memory_gib": 12.0, "max_memory_gib": 12.0, "vram_class": 12, "compute_cap": "12.0", "unified": False}
+hybrid_intel = {"vendor": "intel", "family": "intel-arc-140v", "memory_gib": 23.1, "max_memory_gib": 23.1, "unified": True}
+hybrid = {"platform": "x86", "ram_gib": 62.0, "ram_class": 64, "gpus": [hybrid_intel, hybrid_nvidia]}
+upscalers = {row["id"] for row in a.recipe_listing(a.load_catalog(), hybrid) if row["kind"] == "upscale" and row["available"]}
+check("a laptop with Intel and NVIDIA graphics is offered the NVIDIA upscaler", upscalers == {"realesrgan-x4plus-nvidia"}, repr(upscalers))
 
 cdi_rt = {"run": {"devices": ["cdi-nvidia"]}}
 check("device_lines binds the selected discrete NVIDIA card by UUID and keeps all for unified NVIDIA",
@@ -1524,6 +1563,9 @@ first_set = a.materialize("swap", [old], {"model": "w/model.gguf"})
 second_set = a.materialize("swap", [new], {"model": "w/model.gguf"})
 check("each file set gets its own directory", first_set != second_set)
 check("setting up a new file set leaves the previous one intact", Path(a.fileset_dir("swap", first_set), "w/model.gguf").read_bytes() == b"old")
+a.prune_filesets("swap", second_set)
+a.prune_blobs({a.blob_path(old), a.blob_path(new)})
+check("pruning weights keeps the ones a file set links", [os.path.exists(a.blob_path(record)) for record in (old, new)] == [False, True])
 
 # Exercise typed unit generation, then the real Quadlet parser without starting services.
 hostile = '50% $HOME "quoted space" \\tail'
@@ -2343,6 +2385,8 @@ keyfile = dict(runtime, inputs=dict(runtime["inputs"], key={"file_arg": "--api-k
 check("switching an installed model to a key file is a settings-only update",
       update_for(recipe, keyfile) == {"image": False, "weights": False, "settings": True, "download_bytes": None}
       and a.update_download_bytes(manifest, recipe, keyfile) == 0)
+opted = dict(recipe, hardware=[dict(hw, opt_in_ctx=manifest["variant"]["ctx"]) for hw in recipe["hardware"]])
+check("a context that becomes opt-in is no update for a model that has it", update_for(opted, runtime) is None)
 bad_keyfile = dict(keyfile, inputs=dict(keyfile["inputs"], model={"file_arg": "--model"}))
 check("only the key can map a file argument", any("only the key" in error for error in a.validate_runtime("server", bad_keyfile)))
 override_keyfile = dict(recipe, server={"args": ["--api-key-file=/models/other"]})
@@ -2629,6 +2673,13 @@ with tempfile.TemporaryDirectory() as fake:
     for fd, text in fds.items():
       Path(fake, "proc", pid, "fdinfo", fd).write_text(text)
   held = a.held_bytes("/app.slice/m.service", str(Path(fake, "cg")), str(Path(fake, "proc")))
+  # FastRPC buffers can be shared across processes and duplicated within one.
+  for pid, fd, ino, size, exporter in (("10", "6", 81, 2**30, "system"), ("11", "6", 81, 2**30, "system"),
+                                       ("11", "7", 81, 2**30, "system"), ("11", "8", 82, 2**29, "system"),
+                                       ("11", "9", 83, 2**30, "amdgpu"), ("11", "10", 84, "bad", "system")):
+    Path(fake, "proc", pid, "fdinfo", fd).write_text(f"ino:\t{ino}\nsize:\t{size}\nexp_name:\t{exporter}\n")
+  with_dma = a.held_bytes("/app.slice/m.service", str(Path(fake, "cg")), str(Path(fake, "proc")))
+check("only system DMA heap buffers count, once per inode across all processes", with_dma == held + 2**30 + 2**29, with_dma)
 check("a model holds its anonymous memory and its GTT once per GPU client, across its processes, not its file cache", held == 3 * 2**30, str(held))
 
 a.clear_installing("timed")
@@ -2659,15 +2710,17 @@ with patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0, std
   check("remove stops the setup's unit first", ("stop", a.install_unit("dismissed")) in [call.args for call in stop.call_args_list])
 
 # Stopped mid-load, systemd skips ExecStop and conmon ignores SIGTERM: the container goes first.
-for state, removed in (("activating", True), ("active", False)):
+# One holding a Qualcomm NPU gets time to let go of it.
+for state, removed, devices, grace in (("activating", True, ["render"], "0"), ("activating", True, ["fastrpc"], "10"), ("active", False, ["fastrpc"], "")):
   calls = []
   with patch.object(a, "unit_props", return_value={"ActiveState": state}), \
+       patch.object(a, "load_model", return_value={"runtime": {"run": {"devices": devices}}}), \
        patch.object(a, "systemctl", side_effect=lambda *args, **_: calls.append(args)), \
        patch.object(a.subprocess, "run", side_effect=lambda argv, **_: calls.append(tuple(argv))):
     a.stop_unit("loading")
   unit, container = a.unit_name("loading"), a.unit_base("loading")
-  expected = [("stop", "--no-block", unit), ("podman", "rm", "-v", "-f", "-i", "-t", "0", container), ("stop", unit), ("reset-failed", unit)] if removed else [("stop", unit), ("reset-failed", unit)]
-  check(f"stopping a model that is {state} {'removes its container' if removed else 'leaves it to ExecStop'} and clears a failed state", calls == expected, repr(calls))
+  expected = [("stop", "--no-block", unit), ("podman", "rm", "-v", "-f", "-i", "-t", grace, container), ("stop", unit), ("reset-failed", unit)] if removed else [("stop", unit), ("reset-failed", unit)]
+  check(f"stopping a model on {devices[0]} that is {state} {'removes its container' if removed else 'leaves it to ExecStop'} and clears a failed state", calls == expected, repr(calls))
 a.clear_error("loading")
 with patch.dict(os.environ, {"SERVICE_RESULT": "exit-code"}), patch.object(a, "unit_props", return_value={"InactiveExitTimestamp": "@1"}), patch.object(a, "write_status") as written:
   a.cmd_status(["--write", "--stopped", "loading"])
@@ -2930,6 +2983,16 @@ with tempfile.TemporaryDirectory() as fake_overlay:
   check("ensure_image stops promptly on cancel and cleans its temp dir", cancelled_ok and elapsed < 5.0 and child_terminated and not list(Path(a.data_dir(), "staging").glob("podman-pull-*")) and a.load_installing("puller-cancel").get("pull_tmp") == "", f"cancelled={cancelled_ok} elapsed={elapsed:.2f}s rc={spawned_procs[0].returncode if spawned_procs else None}")
   a.clear_installing("puller-cancel")
 
+# A first setup on a card that other apps leave too little of stops before it downloads (#200).
+for free_vram, held, present, sets_up in ((13.6, 0, None, False), (15.2, 0, None, True), (4.0, 11.5, None, True), (13.6, 0, {}, True)):
+  with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=card_profile), patch.object(a, "recipe_gpu", return_value=card_16), patch.object(a, "compatibility", return_value=(full_variant, "")), patch.object(a, "free_memory", return_value=(40.0, free_vram)), patch.object(a, "local_held_vram_gib", return_value=held), patch.object(a, "load_model", return_value=present), patch.object(a, "raise_gpu_memory"), patch.object(a, "Lock"), patch.object(a, "_use_setup", return_value=0) as setup, patch.object(a, "write_status"):
+    if sets_up:
+      a.cmd_use([rid])
+    else:
+      raises("a card without room for a new model is refused with what it has", lambda: a.cmd_use([rid]), "needs 15 GiB of GPU memory, and other apps leave 13.6 GiB")
+    check(f"{free_vram} GiB free and {held} held {'sets up' if sets_up else 'stops before the download'}{'' if present is None else ' again'}", setup.called == sets_up)
+  a.clear_installing(rid)
+
 # _use_setup pulls the runtime image in parallel with missing weight downloads, and cancels the sibling on failure.
 missing_file = [{"repo": "org/m", "revision": "a" * 40, "path": "model.gguf", "dest": "model.gguf", "size": 1024, "sha256": "c" * 64, "license": "mit"}]
 barrier = threading.Barrier(2, timeout=3)
@@ -2942,6 +3005,17 @@ a.clear_installing(rid)
 with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value=None), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "model.gguf"})), patch.object(a, "expected_image_layers", return_value={"aaaaaaaaaaaa": 512}), patch.object(a, "materialize", side_effect=par_materialize), patch.object(a, "ensure_image", side_effect=par_ensure_image), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "unit_active", return_value=False), patch.object(a, "check_headroom", side_effect=a.LocalError(a.NOT_ENOUGH_MEMORY)), patch.object(a, "write_unit_files"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"), patch.object(a, "prune_filesets"):
   check("_use_setup runs weight downloads and runtime image pull concurrently", a.cmd_use([rid]) == 0)
 a.clear_installing(rid)
+
+# An update drops the weights it replaced once the new setup runs, and keeps them when it doesn't start.
+replaced = {"dest": "w/model.gguf", "size": 3, "sha256": hashlib.sha256(b"replaced").hexdigest()}
+for fails in (True, False):
+  plant(replaced, b"old")
+  with patch.object(a, "load_catalog", return_value=cat), patch.object(a, "machine_profile", return_value=profile), patch.object(a, "compatibility", return_value=(variant, "")), patch.object(a, "load_model", return_value={"files": [replaced]}), patch.object(a, "known_models", return_value=[]), patch.object(a, "preflight"), patch.object(a, "build_artifacts", return_value=(missing_file, {"model": "w/model.gguf"})), patch.object(a, "materialize", return_value="a" * 16), patch.object(a, "ensure_image"), patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "activate", side_effect=a.LocalError("no start") if fails else lambda manifest, *_, **__: manifest.update(observed={"load_seconds": 1})), patch.object(a, "memory_used_gib", return_value=1), patch.object(a, "save_model"), patch.object(a, "prune_filesets"), patch.object(a, "prune_image"), patch.object(a, "refresh_list_cache"), patch.object(a, "write_status"):
+    if fails:
+      raises("an update that doesn't start fails", lambda: a.cmd_use([rid]), "no start")
+    else:
+      a.cmd_use([rid])
+  check(f"an update {'that fails keeps' if fails else 'drops'} the weights it replaces", os.path.exists(a.blob_path(replaced)) == fails)
 
 # Setting up a model whose runtime prepares files asks for their room before the download, less what an earlier try wrote.
 prep_rt_id = cat.recipes[rid]["runtime"]
@@ -4580,6 +4654,7 @@ with tempfile.TemporaryDirectory() as udir:
   key_file.chmod(0o600)
   stub = ud / "stub-upscaler"
   # Copy input PNG to output path (simulates realesrgan-ncnn-vulkan -i IN -o OUT).
+  # While the "slow" file exists, note the process and hang like a long upscale instead.
   stub.write_text(
     "#!/bin/sh\n"
     "IN=''; OUT=''\n"
@@ -4590,6 +4665,7 @@ with tempfile.TemporaryDirectory() as udir:
     "    *) shift ;;\n"
     "  esac\n"
     "done\n"
+    f"[ -e '{ud}/slow' ] && echo $$ >>'{ud}/pids' && exec sleep 60\n"
     "cp \"$IN\" \"$OUT\"\n"
   )
   stub.chmod(0o700)
@@ -4633,57 +4709,24 @@ with tempfile.TemporaryDirectory() as udir:
     out_png = ud / "sample_out.png"
     in_png.write_bytes(tiny_png)
 
-    # Test resolve_endpoint & HTTP POST /v1/images/upscale against upscale-server.
-    # Persisted manifests store manifest["gpu"] as a family string matching profile.gpus[].family.
-    local_igpu_manifest = {
-      "recipe": upscale_rec, "gpu": "amd-strix-point",
-      "profile": {"gpus": [{"family": "amd-strix-point", "vendor": "amd", "unified": True}]},
-    }
-    local_dgpu_manifest = {
-      "recipe": upscale_rec, "gpu": "nvidia-blackwell",
-      "profile": {"gpus": [{"family": "nvidia-blackwell", "vendor": "nvidia", "unified": False}]},
-    }
-    fresh_ms = int(time.time() * 1000)
-    remote_net = {
-      "updated_ms": fresh_ms,
-      "hosts": {"gpu5090": {"dns": "gpu5090.ts.net"}},
-      "models": {
-        "gpu5090/nomos8k-sc-4x": {
-          "recipe": "nomos8k-sc-4x", "host": "gpu5090", "dns": "gpu5090.ts.net",
-          "kind": "upscale", "paired": True, "unit": "active", "offline": "",
-          "endpoint": f"http://127.0.0.1:{uport}/v1", "ram_total_gib": 128,
-        },
-      },
-    }
-    remote_cfg = {"gpu5090": {"host": "gpu5090", "dns": "gpu5090.ts.net"}}
-    active_props = {"ActiveState": "active"}
-    with patch.object(a, "known_models", return_value=["nomos8k-sc-4x"]), \
-         patch.object(a, "load_model", return_value=local_igpu_manifest), \
-         patch.object(a, "unit_props", return_value=active_props), \
-         patch.object(a, "warming", return_value=False), \
+    # resolve prints a running model's endpoint, which takes POST /v1/images/upscale.
+    unit = {"ActiveState": "active"}
+    def resolve(*argv):
+      out, err = io.StringIO(), io.StringIO()
+      with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+        a.cmd_resolve(["upscale", *argv])
+      return json.loads(out.getvalue()), out.getvalue(), err.getvalue()
+    installed = {"nomos8k-sc-4x": {"recipe": upscale_rec}, "writer": {"recipe": {}}}
+    with patch.object(a, "known_models", return_value=list(installed)), \
+         patch.object(a, "load_model", side_effect=installed.get), \
+         patch.object(a, "unit_props", side_effect=lambda *args: unit), \
          patch.object(a, "port_for", return_value=uport), \
-         patch.object(a, "ensure_key", return_value="upscale-test-secret-key"), \
-         patch.object(a, "key_path", return_value=str(key_file)), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=remote_net), \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_auto = a.resolve_endpoint("upscale")
-      check("resolve_endpoint prefers paired remote firepower over local iGPU",
-            chosen_auto["label"] == "gpu5090/nomos8k-sc-4x" and chosen_auto["key_file"] == str(key_file))
-      chosen_local = a.resolve_endpoint("upscale", local_only=True)
-      check("resolve_endpoint --local selects local upscaler",
-            chosen_local["label"] == "nomos8k-sc-4x")
-      chosen_host = a.resolve_endpoint("upscale", host="gpu5090")
-      check("resolve_endpoint --host selects named paired host",
-            chosen_host["label"] == "gpu5090/nomos8k-sc-4x")
-      buf = io.StringIO()
-      with patch.object(sys, "stdout", buf):
-        rc = a.cmd_resolve(["upscale"])
-      resolved_json = json.loads(buf.getvalue())
-      check("cmd_resolve outputs endpoint and key_file without leaking secret key",
-            rc == 0 and resolved_json["label"] == "gpu5090/nomos8k-sc-4x"
-            and resolved_json["key_file"] == str(key_file)
-            and "upscale-test-secret-key" not in buf.getvalue())
+         patch.object(a, "key_path", return_value=str(key_file)):
+      resolved_json, printed, _ = resolve()
+      check("resolve prints a running model's endpoint and key file, not the key",
+            resolved_json == {"label": "nomos8k-sc-4x", "endpoint": f"http://127.0.0.1:{uport}/v1", "key_file": str(key_file)}
+            and "upscale-test-secret-key" not in printed)
+      raises("resolve takes only a model of the kind asked for", lambda: a.cmd_resolve(["upscale", "--model", "writer"]), "not an installed upscale model")
       req = a.urllib.request.Request(
         f"{resolved_json['endpoint']}/images/upscale?format=png",
         data=tiny_png,
@@ -4749,49 +4792,62 @@ with tempfile.TemporaryDirectory() as udir:
       finally:
         conn.close()
 
-    # Local discrete GPU wins when ready, but an activating or warming local discrete GPU falls back to active remote.
-    with patch.object(a, "known_models", return_value=["nomos8k-sc-4x"]), \
-         patch.object(a, "load_model", return_value=local_dgpu_manifest), \
-         patch.object(a, "unit_props", return_value=active_props), \
-         patch.object(a, "warming", return_value=False), \
+      # A client that leaves takes its upscale with it, whether that is running or waiting its turn.
+      def post_upscale():
+        client = a.http.client.HTTPConnection("127.0.0.1", uport, timeout=10)
+        client.request("POST", "/v1/images/upscale", body=tiny_png, headers={"Authorization": "Bearer upscale-test-secret-key"})
+        return client
+      def wait_until(condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+          time.sleep(0.02)
+        return condition()
+      slow, pids = ud / "slow", ud / "pids"
+      slow.touch()
+      running = post_upscale()
+      wait_until(lambda: pids.exists() and pids.read_text().endswith("\n"))
+      slow_pid = int(pids.read_text())
+      waiting = post_upscale()
+      time.sleep(0.3)
+      waiting.close()
+      time.sleep(0.5)
+      slow.unlink()
+      following = post_upscale()
+      time.sleep(0.3)
+      check("upscale-server keeps working for a connected client when a waiting one leaves", Path(f"/proc/{slow_pid}").exists())
+      running.close()
+      check("upscale-server kills the upscale of a client that disconnects", wait_until(lambda: not Path(f"/proc/{slow_pid}").exists()))
+      started = time.monotonic()
+      fresp = following.getresponse()
+      check("upscale-server gives the slot of a waiting client that left to the next, which starts once the running one is cancelled",
+            fresp.status == 200 and fresp.read().startswith(b"\x89PNG") and time.monotonic() - started < 2)
+      following.close()
+
+    # A stopped or still starting model is started and waited for.
+    def fake_start(argv):
+      unit["started"] = argv
+      print("Started")
+      return 0
+    with patch.object(a, "known_models", return_value=list(installed)), \
+         patch.object(a, "load_model", side_effect=installed.get), \
+         patch.object(a, "unit_props", side_effect=lambda *args: unit), \
          patch.object(a, "port_for", return_value=uport), \
-         patch.object(a, "ensure_key", return_value="upscale-test-secret-key"), \
          patch.object(a, "key_path", return_value=str(key_file)), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=remote_net), \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_dgpu = a.resolve_endpoint("upscale")
-      check("resolve_endpoint keeps local discrete GPU over remote",
-            chosen_dgpu["label"] == "nomos8k-sc-4x")
-
-    with patch.object(a, "known_models", return_value=["nomos8k-sc-4x"]), \
-         patch.object(a, "load_model", return_value=local_dgpu_manifest), \
-         patch.object(a, "unit_props", return_value={"ActiveState": "activating"}), \
-         patch.object(a, "warming", return_value=False), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=remote_net), \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_while_starting = a.resolve_endpoint("upscale")
-      check("resolve_endpoint skips activating local model in favor of ready remote",
-            chosen_while_starting["label"] == "gpu5090/nomos8k-sc-4x")
-      raises("resolve_endpoint --local reports activating model as starting",
-             lambda: a.resolve_endpoint("upscale", local_only=True), "still starting")
-
-    # Stale network.json triggers write_network refresh so stopped/newly-started remotes update cleanly.
-    stale_net = dict(remote_net, updated_ms=0)
-    with patch.object(a, "known_models", return_value=[]), \
-         patch.object(a, "load_remotes", return_value=remote_cfg), \
-         patch.object(a, "load_network", return_value=stale_net), \
-         patch.object(a, "write_network", return_value=remote_net) as refreshed, \
-         patch.object(a, "remote_key_path", return_value=str(key_file)):
-      chosen_refreshed = a.resolve_endpoint("upscale")
-      check("resolve_endpoint refreshes stale network.json before selecting remote",
-            refreshed.called and chosen_refreshed["label"] == "gpu5090/nomos8k-sc-4x")
-
-    with patch.object(a, "known_models", return_value=[]), \
-         patch.object(a, "load_remotes", return_value={}):
-      raises("resolve_endpoint explains local and tailnet setup when none available",
-             lambda: a.resolve_endpoint("upscale"), "omarchy models use best upscale")
+         patch.object(a, "systemctl", side_effect=lambda *args: unit.update(ActiveState="active")), \
+         patch.object(a, "cmd_start", side_effect=fake_start) as starter:
+      for state in ("inactive", "activating"):
+        unit.clear()
+        unit["ActiveState"] = state
+        resolved_json, _, said = resolve()
+        check(f"resolve waits for a model that is {state}, with only its endpoint on stdout",
+              unit["started"] == ["nomos8k-sc-4x"] and resolved_json["label"] == "nomos8k-sc-4x"
+              and said == "Starting nomos8k-sc-4x\nStarted\n")
+      unit["ActiveState"] = "inactive"
+      starter.side_effect = a.LocalError("Not enough memory to start model")
+      with patch.object(sys, "stderr", io.StringIO()):
+        raises("resolve passes on why a model can't start", lambda: a.cmd_resolve(["upscale"]), "Not enough memory")
+    with patch.object(a, "known_models", return_value=[]):
+      raises("resolve says how to set up a model when there is none", lambda: a.cmd_resolve(["upscale"]), "omarchy models use best upscale")
   finally:
     proc.terminate()
     proc.wait(timeout=5)
